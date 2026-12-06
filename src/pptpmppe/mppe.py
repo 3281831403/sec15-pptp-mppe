@@ -7,7 +7,7 @@ import re
 
 ERROR = "invalid pptp control message"
 STAGES = ("control", "call", "keys", "negotiate", "session")
-TYPES = (1, 2, 3, 7, 8, 12, 15)
+TYPES = (1, 2, 7, 8, 12, 15)
 BEARERS = (1, 2, 3)
 FRAMING = (1, 2, 3)
 KEY_BITS = (40, 56, 128)
@@ -15,12 +15,10 @@ BITS = {40: 1, 56: 2, 128: 4}
 START_KEYS = ("protocol_version", "framing", "bearer", "max_channels", "firmware", "hostname", "vendor")
 CALL_KEYS = ("call_id", "call_serial", "min_bps", "max_bps", "bearer", "phone", "subaddress", "mppe")
 MPPE_KEYS = ("policy", "key_bits", "stateless")
-COOKIE = re.compile(r"^[0-9a-f]{14,16}$")
+COOKIE = re.compile(r"^[0-9a-f]{16}$")
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
-PLAIN64 = re.compile(r"^[\x20-\x7e]{1,64}$")
-SUB = re.compile(r"^[\x20-\x7e]{0,64}$")
-PHONE = re.compile(r"^[0-9A-Za-z*#]{1,32}$")
+PHONE = re.compile(r"^[0-9*#]{1,32}$")
 
 
 def _fail():
@@ -41,6 +39,12 @@ def _mapping(value, keys):
 
 def _text(value, pattern):
     if not isinstance(value, str) or pattern.match(value) is None:
+        _fail()
+    return value
+
+
+def _text_max(value, limit):
+    if not isinstance(value, str) or len(value) > limit:
         _fail()
     return value
 
@@ -66,8 +70,8 @@ def _start(payload):
     bearer = _int(payload["bearer"], 1, 3)
     channels = _int(payload["max_channels"], 1, 255)
     firmware = _int(payload["firmware"], 1, 65535)
-    hostname = _text(payload["hostname"], PLAIN64)
-    vendor = _text(payload["vendor"], PLAIN64)
+    hostname = _text_max(payload["hostname"], 64)
+    vendor = _text_max(payload["vendor"], 64)
     return {
         "protocol_version": 1,
         "framing": framing,
@@ -82,16 +86,16 @@ def _start(payload):
 def _call(payload):
     _mapping(payload, CALL_KEYS)
     call_id = _int(payload["call_id"], 1, 65535)
-    serial = _int(payload["call_serial"], 1, 2 ** 32 - 1)
-    low = _int(payload["min_bps"], 0, 2 ** 32 - 1)
+    serial = _int(payload["call_serial"], 0, 2 ** 32 - 1)
+    low = _int(payload["min_bps"], 2400, 2 ** 32 - 1)
     high = _int(payload["max_bps"], 2400, 2 ** 32 - 1)
     if high < low:
         _fail()
     bearer = _int(payload["bearer"], 1, 3)
     phone = _text(payload["phone"], PHONE)
-    subaddress = _text(payload["subaddress"], SUB)
+    subaddress = _text_max(payload["subaddress"], 64)
     mppe = _mapping(payload["mppe"], MPPE_KEYS)
-    policy = _int(mppe["policy"], 0, 4)
+    policy = _int(mppe["policy"], 0, 3)
     key_bits = mppe["key_bits"]
     if key_bits not in KEY_BITS:
         _fail()
@@ -116,7 +120,7 @@ def decode_control(message):
     kind = message["type"]
     if kind not in TYPES:
         _fail()
-    length = _int(message["length"], 1, 65535)
+    length = _int(message["length"], 1, 1024)
     cookie = _text(message["cookie"], COOKIE)
     payload = message["payload"]
     if not isinstance(payload, dict):
@@ -160,6 +164,8 @@ def bind_call(decoded, active):
     if control["type"] != 7 or control["body"]["kind"] != "call":
         return _rejected("call", "not_call")
     call_id = control["body"]["call"]["call_id"]
+    if call_id in active:
+        return _rejected("call", "call_conflict")
     return {
         "state": "bound",
         "stage": "call",
@@ -183,17 +189,17 @@ def derive_keys(bound, secret):
     salt = _text(secret["salt"], HEX16)
     mppe = bound["control"]["body"]["call"]["mppe"]
     bits = mppe["key_bits"]
-    size = bits // 8 * 2
     digest = hashlib.sha256(
         "|".join([nt_hash, challenge, salt, str(bits)]).encode("utf-8")
     ).hexdigest()
+    key = digest[: bits // 4]
     return {
         "state": "derived",
         "stage": "keys",
         "stages": list(STAGES[:3]),
         "control": bound["control"],
         "call_id": bound["call_id"],
-        "key": digest[:32],
+        "key": key,
         "key_bits": bits,
         "stateless": mppe["stateless"],
         "audit": [],
@@ -215,6 +221,10 @@ def negotiate(derived, policy):
     bits = derived["key_bits"]
     if bits < minimum:
         return _rejected("negotiate", "bits_too_weak")
+    if not allowed & BITS[bits]:
+        return _rejected("negotiate", "bits_not_allowed")
+    if require and not derived["stateless"]:
+        return _rejected("negotiate", "stateless_required")
     return {
         "state": "negotiated",
         "stage": "negotiate",
